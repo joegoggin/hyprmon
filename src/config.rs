@@ -95,6 +95,7 @@ impl MonitorDatabase {
             // description inconsistently). Without this, both rules match the live
             // monitor and Hyprland's last-wins clobbers the intended position.
             for ws in &mut db.workspaces {
+                normalize_legacy_desc_keys(ws);
                 dedup_prefix_keys(ws);
             }
             db.config_path = Some(path.to_path_buf());
@@ -123,22 +124,20 @@ impl MonitorDatabase {
 
     /// Stable identity key for a monitor.
     ///
-    /// Laptops keep their connector name (`eDP-1`). External monitors are keyed by
-    /// `make + model` and deliberately drop the serial: Hyprland reports the serial
-    /// in the description only intermittently, so including it splits one physical
-    /// panel across multiple entries. Hyprland matches `desc:` as a prefix, so the
-    /// serial-free form still resolves to the connected monitor.
+    /// Laptops keep their connector name (`eDP-1`). External monitors use the live
+    /// Hyprland description through the end of the model name, deliberately dropping
+    /// the serial. Using the description rather than `make + model` is important:
+    /// Hyprland normalizes delimiter characters such as the comma in `VIZIO, Inc`,
+    /// while the separate `make` field retains them. Unsafe descriptions fall back
+    /// to the connector name so they can never corrupt `monitors.conf`.
     pub fn get_monitor_key(monitor: &MonitorConfig) -> String {
         if monitor.name.starts_with("eDP") {
             return monitor.name.clone();
         }
-        let identity = format!("{} {}", monitor.make.trim(), monitor.model.trim());
-        let identity = identity.trim();
-        if identity.is_empty() {
-            format!("desc:{}", monitor.description.trim())
-        } else {
-            format!("desc:{identity}")
-        }
+
+        safe_description_prefix(monitor)
+            .map(|description| format!("desc:{description}"))
+            .unwrap_or_else(|| monitor.name.clone())
     }
 
     /// Get current active workspace
@@ -406,6 +405,78 @@ pub fn splice_managed_block(existing: &str, block: &str) -> String {
     managed
 }
 
+/// Return a Hyprland-safe, serial-free prefix of the live monitor description.
+/// Monitor rules are comma-delimited and do not provide escaping for commas, so
+/// an unsafe description must never be written as a `desc:` selector.
+fn safe_description_prefix(monitor: &MonitorConfig) -> Option<String> {
+    let description = monitor.description.trim();
+    if !is_safe_description(description) {
+        return None;
+    }
+
+    let model = monitor.model.trim();
+    let make = monitor.make.trim();
+    let prefix = if !model.is_empty() {
+        if let Some(start) = description.find(model) {
+            &description[..start + model.len()]
+        } else {
+            description
+        }
+    } else if !make.is_empty() {
+        if let Some(start) = description.find(make) {
+            &description[..start + make.len()]
+        } else {
+            description
+        }
+    } else {
+        description
+    };
+
+    Some(prefix.trim().to_string())
+}
+
+fn is_safe_description(description: &str) -> bool {
+    !description.is_empty()
+        && !description
+            .chars()
+            .any(|ch| ch == ',' || ch == '\n' || ch == '\r' || ch.is_control())
+}
+
+/// Migrate keys written by v1.1.x from raw `make + model` metadata. In
+/// particular, `desc:VIZIO, Inc ...` is invalid Hyprland syntax. When the safe
+/// equivalent already exists, keep it; otherwise move the saved settings to the
+/// normalized key so no user configuration is lost.
+fn normalize_legacy_desc_keys(ws: &mut Workspace) {
+    let unsafe_keys: Vec<String> = ws
+        .monitors
+        .keys()
+        .filter(|key| {
+            key.strip_prefix("desc:")
+                .is_some_and(|description| !is_safe_description(description))
+        })
+        .cloned()
+        .collect();
+
+    for key in unsafe_keys {
+        let Some(saved) = ws.monitors.remove(&key) else {
+            continue;
+        };
+        let description = key.strip_prefix("desc:").unwrap_or(&key);
+        let normalized = description
+            .chars()
+            .filter(|ch| *ch != ',' && !ch.is_control())
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !normalized.is_empty() {
+            ws.monitors
+                .entry(format!("desc:{normalized}"))
+                .or_insert(saved);
+        }
+    }
+}
+
 /// Returns true when `short` is a `desc:` key that is a space-delimited prefix of
 /// `long` — i.e. they identify the same panel, with `long` carrying an extra
 /// serial token Hyprland sometimes appends.
@@ -612,6 +683,21 @@ mod tests {
     }
 
     #[test]
+    fn stable_key_uses_hyprlands_normalized_vizio_description() {
+        let m = monitor("HDMI-A-2", "VIZIO, Inc", "D24h-G9", "VIZIO Inc D24h-G9");
+        assert_eq!(
+            MonitorDatabase::get_monitor_key(&m),
+            "desc:VIZIO Inc D24h-G9"
+        );
+    }
+
+    #[test]
+    fn unsafe_description_falls_back_to_connector() {
+        let m = monitor("HDMI-A-2", "VIZIO, Inc", "D24h-G9", "VIZIO, Inc D24h-G9");
+        assert_eq!(MonitorDatabase::get_monitor_key(&m), "HDMI-A-2");
+    }
+
+    #[test]
     fn laptop_keeps_connector_name() {
         let m = monitor("eDP-1", "Najing", "0x004D", "Najing CEC 0x004D");
         assert_eq!(MonitorDatabase::get_monitor_key(&m), "eDP-1");
@@ -723,6 +809,22 @@ mod tests {
     }
 
     #[test]
+    fn load_from_normalizes_and_dedups_comma_description() {
+        let p = temp_path("comma_desc");
+        let json = r#"{"workspaces":[{"name":"Default","monitors":{
+            "desc:VIZIO Inc D24h-G9":{"resolution":"1366x768","refresh_rate":59.79,"scale":1.0,"rotation":0,"position_x":0,"position_y":0,"is_primary":false},
+            "desc:VIZIO, Inc D24h-G9":{"resolution":"1366x768","refresh_rate":59.79,"scale":1.0,"rotation":0,"position_x":100,"position_y":0,"is_primary":false}
+        }}],"active_workspace":0}"#;
+        std::fs::write(&p, json).unwrap();
+        let db = MonitorDatabase::load_from(&p).unwrap();
+        let monitors = &db.workspaces[0].monitors;
+        assert_eq!(monitors.len(), 1);
+        assert!(monitors.contains_key("desc:VIZIO Inc D24h-G9"));
+        assert!(!monitors.keys().any(|key| key.contains(',')));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
     fn config_path_points_at_hypr_dir() {
         assert!(MonitorDatabase::config_path().ends_with(".config/hypr/monitors.json"));
     }
@@ -811,7 +913,7 @@ mod tests {
         assert_eq!(MonitorDatabase::get_monitor_key(&m), "desc:Some Desc 123");
         m.make = "MSI".into();
         m.model = "MP275Q".into();
-        assert_eq!(MonitorDatabase::get_monitor_key(&m), "desc:MSI MP275Q");
+        assert_eq!(MonitorDatabase::get_monitor_key(&m), "desc:Some Desc 123");
     }
 
     #[test]
